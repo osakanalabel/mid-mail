@@ -57,9 +57,15 @@ let tokenClient = null;
 const TOKEN_KEY = NS + ':token';
 const FORCE_CONSENT_KEY = NS + ':force_consent';
 const PROFILE_KEY = NS + ':profile';
+const PENDING_KEY = NS + ':pending';
+const PENDING_MAX_AGE = 30 * 60 * 1000;
 
 // silentReauth 実行中だけ error_callback を横取りするためのフック
 let authErrorHandler = null;
+
+// 送信フロー中に認証失敗扱いになったか。立っている状態で認証成功が届いたら
+// （遅延成功・サインイン画面からの再サインイン）「もう一度送信」を案内する
+let resumeSendHint = false;
 
 // 有効な保存トークンを { token, expiresAt } で返す。無効/期限切れなら null。
 function loadStoredToken() {
@@ -122,6 +128,10 @@ function initAuth() {
       accessToken = resp.access_token;
       storeToken(resp.access_token, Number(resp.expires_in) || 3600);
       $('overlay-auth').classList.add('hidden');
+      if (resumeSendHint) {
+        resumeSendHint = false;
+        showToast('認証を回復しました。もう一度「送信」を押してください', 'info', 5000);
+      }
       await fetchAndShowEmail();
     },
     // ポップアップ起動失敗・途中閉じは callback ではなくこちらに来る
@@ -239,6 +249,7 @@ function signOut() {
   accessToken = null;
   clearStoredToken();
   localStorage.removeItem(PROFILE_KEY);
+  clearPendingDraft();
   // 次回サインイン時に必ず同意・アカウント選択を通させる（旧スコープ引き継ぎ事故の防止）
   localStorage.setItem(FORCE_CONSENT_KEY, 'true');
   $('from-email').textContent = '';
@@ -298,6 +309,7 @@ async function requestTokenAndSend(to, subject, body) {
     await fetchAndShowEmail();
     await doSend(to, subject, body);
   } catch {
+    resumeSendHint = true;
     showToast('認証に失敗しました', 'error');
     $('overlay-auth').classList.remove('hidden');
   }
@@ -315,6 +327,7 @@ async function doSend(to, subject, body) {
     if (e.message.includes('401') || e.message.includes('invalid')) {
       accessToken = null;
       clearStoredToken();
+      resumeSendHint = true;
       $('overlay-auth').classList.remove('hidden');
       showToast('認証切れです。再度サインインしてください', 'error');
     } else {
@@ -334,7 +347,8 @@ function resetToastAnimation(el) {
   el.style.animation = '';
 }
 
-function showToast(msg, type = 'success') {
+// type: 'success'（緑）/ 'error'（赤）/ 'info'（amber、次の操作の案内）
+function showToast(msg, type = 'success', duration = 3000) {
   const el = $('toast');
   if (el._setupHandler) {
     el.removeEventListener('click', el._setupHandler);
@@ -343,12 +357,52 @@ function showToast(msg, type = 'success') {
   el.textContent = msg;
   el.className = [
     'fixed top-4 left-1/2 -translate-x-1/2 z-50 px-5 py-3 rounded-xl text-white text-sm font-medium shadow-lg',
-    type === 'success' ? 'bg-green-600' : 'bg-red-500',
+    { success: 'bg-green-600', error: 'bg-red-500', info: 'bg-amber-dark' }[type] || 'bg-red-500',
   ].join(' ');
   el.classList.remove('hidden');
   resetToastAnimation(el);
   clearTimeout(el._timer);
-  el._timer = setTimeout(() => el.classList.add('hidden'), 3000);
+  el._timer = setTimeout(() => el.classList.add('hidden'), duration);
+}
+
+// ── 認証前の入力退避 ───────────────────────────────────────
+// 送信ボタンからの再認証中に PWA が再読み込みされると、編集した件名・本文が
+// 定型文に戻ってしまう。再認証に入る直前だけ退避し、次回起動時に復元する。
+// 普段のリロードで定型文に戻る挙動は変えない（退避は認証をはさむときだけ）。
+function savePendingDraft(recipientId) {
+  localStorage.setItem(PENDING_KEY, JSON.stringify({
+    recipientId,
+    templateId: $('select-template').value,
+    subject:    $('preview-subject').value,
+    body:       $('preview-body').value,
+    ccSelf:     $('chk-cc-self').checked,
+    bccSelf:    $('chk-bcc-self').checked,
+    savedAt:    Date.now(),
+  }));
+}
+
+function clearPendingDraft() {
+  localStorage.removeItem(PENDING_KEY);
+}
+
+// 退避分が PENDING_MAX_AGE 以内なら復元して true。復元は1回限り（読んだら消す）。
+// 送り先・定型文が削除済みなら、その選択は現状のまま。
+function restorePendingDraft() {
+  let d = null;
+  try { d = JSON.parse(localStorage.getItem(PENDING_KEY) || 'null'); } catch {}
+  clearPendingDraft();
+  if (!d || !d.savedAt || Date.now() - d.savedAt > PENDING_MAX_AGE) return false;
+
+  const { recipients, templates } = getData();
+  if (templates.find(t => t.id === d.templateId))  $('select-template').value  = d.templateId;
+  if (recipients.find(r => r.id === d.recipientId)) $('select-recipient').value = d.recipientId;
+  $('preview-subject').value = d.subject ?? '';
+  $('preview-body').value    = d.body ?? '';
+  $('chk-cc-self').checked   = !!d.ccSelf;
+  $('chk-bcc-self').checked  = !!d.bccSelf;
+  updateResetBtn();
+  updateSendBtn();
+  return true;
 }
 
 function setBtnSendLoading(loading) {
@@ -576,6 +630,8 @@ function deleteTemplate() {
 document.addEventListener('DOMContentLoaded', () => {
 
   populateSelects();
+  // 認証中の再読み込みで退避された入力があれば、定型文展開の上から復元
+  const restoredDraft = restorePendingDraft();
 
   // ヘッダにバージョン表示（<meta name="app-version"> から）
   const v = document.querySelector('meta[name="app-version"]')?.content || '';
@@ -599,6 +655,15 @@ document.addEventListener('DOMContentLoaded', () => {
     if (showSplash) waits.push(new Promise(r => setTimeout(r, 1000)));
     Promise.all(waits).then(() => {
       $('overlay-splash').classList.add('hidden');
+      // 復元の案内はスプラッシュが消えてから。サインイン画面が出ている場合は
+      // ここでは出さず、サインイン成功時に「認証を回復しました」で案内する
+      if (restoredDraft) {
+        if ($('overlay-auth').classList.contains('hidden')) {
+          showToast('送信されていません。もう一度「送信」を押してください', 'info', 5000);
+        } else {
+          resumeSendHint = true;
+        }
+      }
     });
 
     // サインインボタン：初回・signOut直後・スコープ不足後は強制同意、
@@ -644,11 +709,21 @@ document.addEventListener('DOMContentLoaded', () => {
     const r = recipients.find(x => x.id === rId);
     if (!r) return;
 
+    // GIS 読み込み前は再認証できない（tokenClient が null のまま進むと
+    // 認証失敗扱いになりサインイン状態を消してしまう）
+    if (!tokenClient) {
+      showToast('読み込み中です。少し待ってから送信してください', 'error');
+      return;
+    }
+
     // トークン残り時間チェック。残り5分以下（失効済み含む）なら確認ダイアログを
     // 開く前に無音再認証。送信ボタン押下時に切れていてダイアログ後にエラー、を防ぐ。
     const stored = loadStoredToken();
     const remaining = stored ? stored.expiresAt - Date.now() : -1;
     if (remaining <= 5 * 60 * 1000) {
+      // 同意画面などで時間がかかり PWA が再読み込みされても入力を失わないよう退避。
+      // silentReauth() より前・同じタップ内で同期的に行う（await を挟まない）
+      savePendingDraft(r.id);
       try {
         await silentReauth();
         $('overlay-auth').classList.add('hidden');
@@ -665,6 +740,7 @@ document.addEventListener('DOMContentLoaded', () => {
           accessToken = null;
           clearStoredToken();
           localStorage.setItem(FORCE_CONSENT_KEY, 'true');
+          resumeSendHint = true;
           $('overlay-auth').classList.remove('hidden');
           showToast('認証切れです。再度サインインしてください', 'error');
           return;
@@ -672,6 +748,8 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     }
 
+    // 確認ダイアログまで来たら退避は不要
+    clearPendingDraft();
     $('dialog-to').textContent = '送信先：' + r.email;
     openModal('dialog-confirm');
   });
