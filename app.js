@@ -626,6 +626,27 @@ function deleteTemplate() {
   openModal('dialog-delete');
 }
 
+// ── アプリの再読み込み ─────────────────────────────────────
+// iOS の PWA にはスーパーリロードがないための代替。index.html をキャッシュを
+// 使わずに取り直してから再読み込みする。JS/CSS は ?v= 付きなので一緒に更新される。
+// 圏外などで取得できないときは、再読み込みせず今の画面を維持する。
+async function reloadApp() {
+  const btn = $('btn-reload');
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '読み込み中…';
+  try {
+    const res = await fetch(location.pathname + location.search, { cache: 'reload' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    await res.text(); // 最後まで受信してキャッシュを確実に更新する
+    location.reload();
+  } catch {
+    btn.disabled = false;
+    btn.textContent = label;
+    showToast('再読み込みできませんでした。通信状況を確認してください', 'error');
+  }
+}
+
 // ── イベント登録 ───────────────────────────────────────────
 document.addEventListener('DOMContentLoaded', () => {
 
@@ -637,6 +658,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const v = document.querySelector('meta[name="app-version"]')?.content || '';
   const vEl = $('app-version');
   if (vEl) vEl.textContent = v ? 'v' + v : '';
+  $('settings-version').textContent = v ? 'v' + v : '';
 
   // PWA standalone 起動時のみスプラッシュを表示（白画面対策）。
   // 通常ブラウザ起動時は出さず即チェックへ。
@@ -692,6 +714,9 @@ document.addEventListener('DOMContentLoaded', () => {
     setView('main');
     populateSelects();
   });
+
+  // アプリの再読み込み
+  $('btn-reload').addEventListener('click', reloadApp);
 
   // セレクト変更
   $('select-template').addEventListener('change', updatePreview);
